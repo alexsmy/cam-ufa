@@ -346,10 +346,28 @@ def render(cams, ok, ext, now):
     def flush():
         if cur is None:
             return
-        items = ''.join(buf)
-        sections.append(
-            '<section class="jk"><h2>%s <span class="cnt">%d</span></h2>'
-            '<div class="cams">%s</div></section>' % (html.escape(cur), len(buf), items))
+        head = html.escape(cur)
+        live = [h for h, alive in buf if alive]
+        dead = [h for h, alive in buf if not alive]
+        if live and dead:
+            # часть камер без сигнала — убираем их под спойлер, место не занимают
+            sections.append(
+                '<section class="jk"><h2>%s <span class="cnt">%d</span></h2>'
+                '<div class="cams">%s</div>'
+                '<details class="off"><summary>Нет данных: %d</summary>'
+                '<div class="cams">%s</div></details></section>'
+                % (head, len(live), ''.join(live), len(dead), ''.join(dead)))
+        elif live:
+            sections.append(
+                '<section class="jk"><h2>%s <span class="cnt">%d</span></h2>'
+                '<div class="cams">%s</div></section>' % (head, len(live), ''.join(live)))
+        else:
+            # весь ЖК без сигнала — сворачиваем целиком
+            sections.append(
+                '<details class="jk jk-off"><summary>%s '
+                '<span class="cnt">нет данных: %d</span></summary>'
+                '<div class="cams">%s</div></details>'
+                % (head, len(dead), ''.join(dead)))
 
     for c in cams:
         cid, jk = c['id'], c.get('jk', '')
@@ -378,15 +396,19 @@ def render(cams, ok, ext, now):
             shot = (f'<a class="shot" href="{stream}">'
                     f'<div style="aspect-ratio:16/9;background:var(--line);border-radius:10px 10px 0 0"></div>'
                     f'{badge}</a>')
-        buf.append(
+        # у камеры без единого кадра таймлапс открывать нечего
+        tl_btn = ''
+        if has_img:
+            tl_btn = (f'<button class="tl-btn" type="button" data-name="{alt}" '
+                      f'title="Таймлапс за сутки" aria-label="Таймлапс за сутки">⏱</button>')
+        buf.append((
             f'<article class="cam" data-id="{cid}" data-search="{search}">'
             f'{shot}<div class="cap"><a class="t" href="{stream}">'
             f'{html.escape(title)}</a>'
             f'<span class="ts">{ts}</span>'
-            f'<button class="tl-btn" type="button" data-name="{alt}" title="Таймлапс за сутки" '
-            f'aria-label="Таймлапс за сутки">⏱</button>'
+            f'{tl_btn}'
             f'<button class="star" type="button" aria-label="В избранное" aria-pressed="false">☆</button>'
-            f'</div></article>')
+            f'</div></article>', has_img))
     flush()
 
     tpl = open('template.html', encoding='utf-8').read()

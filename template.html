@@ -56,6 +56,19 @@ button[aria-pressed=true]{background:var(--chip-a);border-color:var(--acc);color
 .jk h2{position:sticky;top:58px;z-index:5;margin:0 0 10px;padding:4px 0;font-size:16px;line-height:1.25;
   background:var(--card);display:flex;align-items:baseline;gap:8px}
 .jk h2 .cnt{font-size:12px;font-weight:400;color:var(--mut)}
+/* недоступные камеры прячем под спойлер, чтобы не занимали место */
+.jk-off{padding:0}
+.jk-off>summary,.off>summary{cursor:pointer;list-style:none;display:flex;align-items:baseline;gap:8px}
+.jk-off>summary::-webkit-details-marker,.off>summary::-webkit-details-marker{display:none}
+.jk-off>summary{padding:12px 14px;font-size:16px;font-weight:600;line-height:1.25}
+.jk-off>summary::before,.off>summary::before{content:'▸';color:var(--mut);font-size:12px;flex:none;
+  transition:transform .15s}
+.jk-off[open]>summary::before,.off[open]>summary::before{transform:rotate(90deg)}
+.jk-off .cams{padding:0 12px 12px}
+.jk-off>summary .cnt{font-size:12px;font-weight:400;color:var(--mut)}
+.off{grid-column:1/-1;margin-top:6px;border-top:1px dashed var(--line);padding-top:4px}
+.off>summary{padding:6px 2px;font-size:13px;color:var(--mut)}
+.off .cams{margin-top:8px;opacity:.85}
 .cams{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;align-items:start}
 @media(min-width:560px){.cams{grid-template-columns:repeat(2,1fr)}}
 @media(min-width:900px){.cams{grid-template-columns:repeat(3,1fr)}}
@@ -232,6 +245,13 @@ body.locked{overflow:hidden}
     });
     secs.forEach(function(s){
       s.hidden = !s.querySelector('.cam:not([hidden])');
+    });
+    // при поиске и избранном раскрываем спойлеры с совпадениями,
+    // а без фильтра снова сворачиваем, чтобы не занимали место
+    var filtering = !!(term || favOnly);
+    [].slice.call(document.querySelectorAll('details.jk-off, details.off')).forEach(function(d){
+      var has = !!d.querySelector('.cam:not([hidden])');
+      d.open = filtering && has;
     });
     empty.hidden = visible > 0;
   }
