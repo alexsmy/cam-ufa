@@ -4,11 +4,12 @@ on:
   push:
     branches: [main]        # любое изменение в main сразу публикуется
   schedule:
-    # Резервное расписание. GitHub-cron не гарантирует запуск и часто его теряет,
-    # поэтому основной механизм — цепочка update.yml -> ticker.yml (см. ниже).
-    # Резерв раз в час: если цепочка оборвётся, архив за сутки не потеряется.
-    # Минута 13 выбрана подальше от :00 и :30, когда у GitHub пик нагрузки.
-    - cron: '13 * * * *'
+    # Резервное расписание. GitHub-cron не гарантирует запуск и часто его теряет
+    # или задерживает, поэтому основной механизм — цепочка update.yml -> ticker.yml.
+    # Каждые 10 минут запускаем только дешёвую проверку guard: если штатная
+    # цепочка жива и обновление было меньше 20 минут назад, сборка пропускается.
+    # Если цепочка оборвалась — резервный запуск подхватит её в пределах ~10–20 минут.
+    - cron: '4,14,24,34,44,54 * * * *'
   workflow_dispatch:          # можно запустить вручную
 
 permissions:
@@ -23,9 +24,55 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # ── Проверка для резервного cron ────────────────────────────────────────────
+  # Запускается всегда, но только для события schedule может решить пропустить
+  # сборку. Ручной запуск и push в main всегда собираются.
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      needed: ${{ steps.check.outputs.needed }}
+    steps:
+      - id: check
+        name: Проверяем свежесть обновлений
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != "schedule" ]; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Смотрим не на запуски workflow (их создают и сами служебные проверки),
+          # а на время последней публикации Pages. Если публикаций давно не было —
+          # значит цепочка обновлений оборвалась, запускаем сборку.
+          ts=$(gh api "repos/$GITHUB_REPOSITORY/deployments?environment=github-pages&per_page=1" \
+            --jq '.[0].created_at // ""' 2>/dev/null || true)
+
+          if [ -z "$ts" ]; then
+            echo "Публикаций Pages ещё не было — запускаем сборку"
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          age=$(( $(date +%s) - $(date -d "$ts" +%s) ))
+          echo "Последняя публикация Pages: $ts, возраст ${age}с"
+
+          if [ "$age" -lt 1200 ]; then
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            echo "Публикация была менее 20 минут назад — резервный запуск пропускаем"
+          else
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            echo "Публикаций давно не было — запускаем резервное обновление"
+          fi
+
   build:
+    needs: guard
+    if: needs.guard.outputs.needed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact_id }}
     steps:
       # Страховка на случай отмены или падения запуска. Ставим следующий
       # «будильник» в самом начале: даже если этот запуск оборвётся до job chain,
@@ -118,20 +165,32 @@ jobs:
 
       # GitHub отключает расписание, если в репозитории 60 дней нет активности.
       # Раз в неделю обновляем маленький файл, чтобы расписание не остановилось.
+      # Дату берём из последнего коммита, а не из mtime файла: checkout ставит
+      # файлу текущее время, и проверка по mtime никогда не срабатывала.
       - name: Поддерживаем расписание активным
         if: github.ref == 'refs/heads/main'
+        continue-on-error: true
         run: |
-          if [ ! -f last-run.txt ] || [ $(( ($(date +%s) - $(date -r last-run.txt +%s)) / 86400 )) -ge 7 ]; then
+          last=$(git log -1 --format=%ct -- last-run.txt 2>/dev/null || true)
+          now=$(date +%s)
+          if [ -z "$last" ] || [ $(( (now - last) / 86400 )) -ge 7 ]; then
             date -u +%F > last-run.txt
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
             git add last-run.txt
-            git commit -m "keepalive $(date -u +%F)"
-            git push origin HEAD:main
+            if git diff --cached --quiet; then
+              echo "last-run.txt уже актуален"
+            else
+              git commit -m "keepalive $(date -u +%F)"
+              git push origin HEAD:main
+            fi
+          else
+            echo "Keepalive не нужен: последний коммит last-run.txt $(date -u -d "@$last" +%F)"
           fi
 
       - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+      - id: upload
+        uses: actions/upload-pages-artifact@v3
         with:
           path: _site
 
@@ -142,8 +201,93 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      # Не actions/deploy-pages: он передаёт в Pages SHA коммита запуска, а все
+      # запуски обычно идут на одном и том же коммите main. С 15–16.12.2026
+      # GitHub Pages помечает повторный деплой с тем же pages_build_version
+      # успешным, но продолжает отдавать старую версию сайта.
+      # Поэтому для каждого запуска создаём отдельный служебный коммит с тем же
+      # деревом файлов в ветке pages-builds и деплоим под его уникальным SHA.
       - id: deployment
-        uses: actions/deploy-pages@v4
+        name: Публикуем на GitHub Pages
+        uses: actions/github-script@v9
+        env:
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+        with:
+          script: |
+            if (!process.env.ARTIFACT_ID) {
+              throw new Error('Не получен artifact_id сборки');
+            }
+            const { data: head } = await github.rest.git.getCommit({
+              ...context.repo,
+              commit_sha: context.sha,
+            });
+            const { data: buildCommit } = await github.rest.git.createCommit({
+              ...context.repo,
+              message: `Pages build of ${context.sha} (run ${context.runId}, attempt ${process.env.GITHUB_RUN_ATTEMPT})`,
+              tree: head.tree.sha,
+              parents: [context.sha],
+            });
+            const ref = 'heads/pages-builds';
+            try {
+              await github.rest.git.updateRef({
+                ...context.repo,
+                ref,
+                sha: buildCommit.sha,
+                force: true,
+              });
+            } catch (error) {
+              if (error.status !== 422 && error.status !== 404) throw error;
+              await github.rest.git.createRef({
+                ...context.repo,
+                ref: `refs/${ref}`,
+                sha: buildCommit.sha,
+              });
+            }
+            const version = buildCommit.sha;
+            core.info(`Версия сборки Pages: ${version}`);
+            const { data: deployment } = await github.request(
+              'POST /repos/{owner}/{repo}/pages/deployments',
+              {
+                ...context.repo,
+                artifact_id: Number(process.env.ARTIFACT_ID),
+                pages_build_version: version,
+                oidc_token: await core.getIDToken(),
+              }
+            );
+            const id = deployment.id ?? version;
+            core.info(`Создан деплой ${version}, ID: ${id}`);
+            const failed = [
+              'deployment_failed',
+              'deployment_perms_error',
+              'deployment_content_failed',
+              'deployment_cancelled',
+              'deployment_lost',
+            ];
+            const deadline = Date.now() + 6 * 60 * 1000;
+            while (Date.now() < deadline) {
+              await new Promise((resolve) => setTimeout(resolve, 5000));
+              const { data } = await github.request(
+                'GET /repos/{owner}/{repo}/pages/deployments/{deployment_id}',
+                { ...context.repo, deployment_id: id }
+              );
+              core.info(`Статус публикации: ${data.status}`);
+              if (data.status === 'succeed') {
+                const pageUrl = deployment.page_url
+                  ?? (await github.request('GET /repos/{owner}/{repo}/pages', context.repo)).data.html_url;
+                core.setOutput('page_url', pageUrl);
+                core.info(`Опубликовано: ${pageUrl}`);
+                return;
+              }
+              if (failed.includes(data.status)) {
+                core.setFailed(`Публикация Pages завершилась ошибкой: ${data.status}`);
+                return;
+              }
+            }
+            await github.request(
+              'POST /repos/{owner}/{repo}/pages/deployments/{deployment_id}/cancel',
+              { ...context.repo, deployment_id: id }
+            );
+            core.setFailed('Публикация Pages не завершилась за 6 минут');
 
   # ── Самоподдержка ──────────────────────────────────────────────────────────
   # GitHub не гарантирует запуск по cron: за 18 часов расписание */30 не сработало
@@ -151,9 +295,10 @@ jobs:
   # который через ~6 минут запустит этот workflow заново (итого ~9–10 минут).
   # Дополнительно в начале сборки уже поставлен страховочный будильник:
   # если запуск отменят или он упадёт до chain, он всё равно перезапустит сайт.
+  # Резервный cron с guard выше подхватывает цепочку, если она всё же оборвалась.
   chain:
-    needs: [deploy]
-    if: always() && github.ref == 'refs/heads/main'
+    needs: [deploy, guard]
+    if: always() && github.ref == 'refs/heads/main' && needs.guard.outputs.needed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
